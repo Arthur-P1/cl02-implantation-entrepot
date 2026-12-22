@@ -1,0 +1,8 @@
+streamlit
+pandas
+plotly
+shapely
+gurobipy
+matplotlib
+numpy
+openpyxl
