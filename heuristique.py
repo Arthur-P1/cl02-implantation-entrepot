@@ -1,7 +1,10 @@
 # Méthode approchée pour le Packing : heuristique gloutonne + recuit simulé.
 # Remplace le MILP quand le cas est trop gros pour la version gratuite du solveur.
+# Ajout : le recuit peut aussi tenir compte de la demande (poids w), pour rapprocher des quais les types
+# les plus demandés. Avec w = 0 (valeur par défaut), on retrouve exactement l'objectif de l'article.
 import math
 import random
+from exploitation import quai_le_plus_proche
 
 EPS = 1e-9
 
@@ -62,11 +65,20 @@ def construire_plan(types, zones, blocs, ordre, choix=None):
     return places, non_places
 
 
-def evaluer(places, non_places, zones, toutes_zones_utilisees=1):
-    """Surface non couverte (comme l'objectif du MILP), avec une pénalité si un type n'est pas placé
-    ou si une zone reste vide alors que la contrainte (1.2) l'interdit. Plus c'est petit, mieux c'est."""
+def distance_ponderee(places, exploitation):
+    """Somme sur les blocs placés de demande x distance (Manhattan) du centre du bloc au quai le plus proche."""
+    return sum(exploitation["demandes"][p["type"]] * quai_le_plus_proche(p, exploitation["quais"])[1] for p in places)
+
+
+def evaluer(places, non_places, zones, toutes_zones_utilisees=1, exploitation=None, poids=0, distance_ref=1):
+    """Note d'un plan (plus c'est petit, mieux c'est), en m² :
+    (1 - poids) x surface non couverte + poids x (distance pondérée / distance_ref) x surface des zones,
+    avec une pénalité si un type n'est pas placé ou si une zone reste vide alors que la contrainte (1.2) l'interdit.
+    Avec poids = 0, c'est la surface non couverte, comme l'objectif du MILP."""
     aire_zones = sum(z["L"] * z["W"] for z in zones)
-    valeur = aire_zones - sum(p["dx"] * p["dy"] for p in places)
+    valeur = (1 - poids) * (aire_zones - sum(p["dx"] * p["dy"] for p in places))
+    if poids > 0:
+        valeur += poids * distance_ponderee(places, exploitation) / distance_ref * aire_zones
     penalite = 10 * aire_zones
     valeur += penalite * len(non_places)
     if toutes_zones_utilisees:
@@ -92,12 +104,20 @@ def glouton(types, zones, blocs, toutes_zones_utilisees=1):
 # ------------------------------------------------------------------
 # 4) Recuit simulé : améliore le plan glouton
 # ------------------------------------------------------------------
-def recuit_simule(types, zones, blocs, toutes_zones_utilisees=1, iterations=3000, T0=None, alpha=0.998, graine=0):
-    """Part de la solution gloutonne. À chaque itération, on modifie la solution au hasard :
-    soit on échange deux types dans l'ordre de placement, soit on impose un autre bloc à un type.
-    On garde toujours une amélioration ; on accepte parfois une dégradation (probabilité exp(-écart / T))."""
+def recuit_simule(types, zones, blocs, toutes_zones_utilisees=1, iterations=3000, T0=None, alpha=0.998, graine=0,
+                  exploitation=None, poids=0, depart=None):
+    """Part de la solution gloutonne, ou de la solution depart si elle est donnée. À chaque itération, on modifie
+    la solution au hasard : soit on échange deux types dans l'ordre de placement, soit on impose un autre bloc
+    à un type. On garde toujours une amélioration ; on accepte parfois une dégradation (probabilité exp(-écart / T)).
+    poids (entre 0 et 1) : part de la distance pondérée aux quais dans la note ; elle est comparée à celle
+    de la solution de départ (distance de référence)."""
     rng = random.Random(graine)
-    courante = glouton(types, zones, blocs, toutes_zones_utilisees)
+    courante = dict(depart) if depart is not None else glouton(types, zones, blocs, toutes_zones_utilisees)
+    distance_ref = 1
+    if poids > 0:
+        distance_ref = distance_ponderee(courante["places"], exploitation) or 1
+        courante["valeur"] = evaluer(courante["places"], courante["non_places"], zones, toutes_zones_utilisees,
+                                     exploitation, poids, distance_ref)
     meilleure = dict(courante)
     T = T0 if T0 is not None else 0.05 * sum(z["L"] * z["W"] for z in zones)
     for _ in range(iterations):
@@ -110,7 +130,7 @@ def recuit_simule(types, zones, blocs, toutes_zones_utilisees=1, iterations=3000
             n = len(blocs[types[i]["nom"]])
             choix[i] = rng.choice([None] + list(range(n)))
         places, non_places = construire_plan(types, zones, blocs, ordre, choix)
-        valeur = evaluer(places, non_places, zones, toutes_zones_utilisees)
+        valeur = evaluer(places, non_places, zones, toutes_zones_utilisees, exploitation, poids, distance_ref)
         ecart = valeur - courante["valeur"]
         if ecart <= 0 or rng.random() < math.exp(-ecart / max(T, EPS)):
             courante = {"ordre": ordre, "choix": choix, "places": places, "non_places": non_places, "valeur": valeur}
